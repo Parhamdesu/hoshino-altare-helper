@@ -18,7 +18,7 @@ HELPER_TOKEN = os.getenv("HELPER_TOKEN", "").strip()
 DB_PATH = os.getenv("MEMORY_DB_PATH", "hoshino_memory.db")
 UA = "HoshinoHelper/2.0 (+https://hoshino.go.altare.global)"
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 app = FastAPI(title="Hoshino Altare Helper", version=VERSION)
 
 
@@ -458,6 +458,12 @@ async def sticker_make(req: StickerReq, x_helper_token: Optional[str] = Header(d
 # v2.1.0: Multi-Source Day-1 Project Radar (10 keyless sources)
 # ============================================================
 RADAR_EXCLUDED = re.compile(r"\b(solana|sol|robinhood|pump\.fun|raydium|jupiter)\b", re.IGNORECASE)
+
+def _check_auth(x_helper_token: Optional[str]):
+    return check_auth(x_helper_token)
+
+def _db():
+    return sqlite3.connect(DB_PATH)
 
 def _radar_allowed(text: str) -> bool:
     return not RADAR_EXCLUDED.search(text or "")
