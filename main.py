@@ -18,7 +18,7 @@ HELPER_TOKEN = os.getenv("HELPER_TOKEN", "").strip()
 DB_PATH = os.getenv("MEMORY_DB_PATH", "hoshino_memory.db")
 UA = "HoshinoHelper/2.0 (+https://hoshino.go.altare.global)"
 
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 app = FastAPI(title="Hoshino Altare Helper", version=VERSION)
 
 
@@ -732,3 +732,199 @@ async def tts_synth(req: TTSReq, x_helper_token: Optional[str] = Header(default=
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"TTS failed: {e}")
+
+
+# ============================================================
+# v2.2.0: Host-Powered Deep Research Engine (parallel, SQLite dedup)
+# ============================================================
+DEEP_TRACKS = {
+    "ai_agents": {
+        "label": "AI Agents & Open-Source Tools",
+        "gh": "(topic:ai-agent OR topic:mcp OR "coding agent" OR "headless browser") created:>2026-12-20",
+        "hn": "ai agent mcp",
+        "subs": ["LocalLLaMA", "AI_Agents"],
+        "devto": "ai",
+    },
+    "free_apis_hosts": {
+        "label": "Free No-Card LLM APIs, Hosting & Sandboxes",
+        "gh": "("free llm api" OR "agent sandbox" OR "free hosting" OR "openai compatible") pushed:>2026-12-18",
+        "hn": "free api hosting sandbox",
+        "subs": ["selfhosted", "LocalLLaMA"],
+        "devto": "opensource",
+    },
+    "web3_games": {
+        "label": "Brand-New Onchain & Browser Games",
+        "gh": "("onchain game" OR "web3 game" OR "browser game" OR "webgpu game") pushed:>2026-12-15",
+        "hn": "browser game webgpu",
+        "subs": ["cryptogaming", "webgames"],
+        "devto": "gamedev",
+    },
+    "depin_dvpn": {
+        "label": "DePIN Nodes & Clean-IP dVPN",
+        "gh": "(depin OR dvpn OR "decentralized vpn" OR "residential proxy" OR wireguard) pushed:>2026-12-15",
+        "hn": "depin vpn proxy",
+        "subs": ["DePIN", "ethdev"],
+        "devto": "web3",
+    },
+    "web3_testnets": {
+        "label": "New Web3 Testnets, Protocols & Airdrops",
+        "gh": "(testnet OR airdrop OR "l2" OR "onchain") created:>2026-12-15",
+        "hn": "web3 testnet protocol",
+        "subs": ["ethdev", "defi"],
+        "devto": "blockchain",
+    },
+}
+
+class DeepResearchReq(BaseModel):
+    topic: str = ""
+    focus: str = "all"      # all | ai_agents | free_apis_hosts | web3_games | depin_dvpn | web3_testnets
+    limit_per_track: int = 8
+    only_new: bool = True
+
+@app.post("/deep-research")
+async def deep_research(req: DeepResearchReq, x_helper_token: Optional[str] = Header(default=None)):
+    _check_auth(x_helper_token)
+    try:
+        return await _deep_research_impl(req)
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "tracks": {}, "total_items": 0}
+
+async def _deep_research_impl(req: DeepResearchReq):
+    focus = (req.focus or "all").lower().strip()
+    lim = max(3, min(int(req.limit_per_track or 8), 15))
+    custom_topic = (req.topic or "").strip()
+    selected = (
+        {focus: DEEP_TRACKS[focus]}
+        if focus in DEEP_TRACKS
+        else DEEP_TRACKS
+    )
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; HoshinoDeepResearch/2.2)"}
+    tracks_out: dict[str, list[dict]] = {}
+    sources_hit: dict[str, int] = {}
+    new_urls: list[str] = []
+
+    def push(track_key: str, bucket: list[dict], source: str, title: str, url: str, summary: str = ""):
+        if not title or not url:
+            return
+        blob = f"{title} {summary} {url}"
+        if not _radar_allowed(blob):
+            return
+        norm_url = url.split("?")[0].rstrip("/")
+        if req.only_new and _seen_radar(norm_url):
+            return
+        if any(x["url"].split("?")[0].rstrip("/") == norm_url for x in bucket):
+            return
+        bucket.append({
+            "source": source,
+            "title": title.strip()[:140],
+            "url": url.strip(),
+            "summary": (summary or "").strip()[:260],
+        })
+        sources_hit[source] = sources_hit.get(source, 0) + 1
+        new_urls.append(norm_url)
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
+        async def run_track(tkey: str, cfg: dict):
+            bucket: list[dict] = []
+            gh_q = f"({custom_topic}) pushed:>2026-12-01" if custom_topic else cfg["gh"]
+            hn_q = custom_topic if custom_topic else cfg["hn"]
+
+            async def gh_job():
+                try:
+                    r = await client.get(
+                        "https://api.github.com/search/repositories",
+                        params={"q": gh_q, "sort": "stars" if not custom_topic else "updated", "order": "desc", "per_page": 10},
+                    )
+                    if r.status_code == 200:
+                        for it in r.json().get("items") or []:
+                            push(tkey, bucket, "GitHub", it.get("full_name", ""), it.get("html_url", ""), f"★{it.get('stargazers_count',0)} · {it.get('created_at','')[:10]} · {it.get('description') or ''}")
+                except Exception:
+                    pass
+
+            async def hn_job():
+                try:
+                    r = await client.get(
+                        "https://hn.algolia.com/api/v1/search_by_date",
+                        params={"query": hn_q, "tags": "story", "hitsPerPage": 8},
+                    )
+                    if r.status_code == 200:
+                        for h in r.json().get("hits") or []:
+                            u = h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}"
+                            push(tkey, bucket, "HN", h.get("title", ""), u, f"▲{h.get('points',0)} · {str(h.get('created_at',''))[:10]}")
+                except Exception:
+                    pass
+
+            async def reddit_job():
+                for sub in cfg["subs"]:
+                    try:
+                        r = await client.get(f"https://www.reddit.com/r/{sub}/new.json?limit=5")
+                        if r.status_code == 200:
+                            for ch in ((r.json().get("data") or {}).get("children") or []):
+                                d = ch.get("data") or {}
+                                u = d.get("url") or f"https://www.reddit.com{d.get('permalink','')}"
+                                push(tkey, bucket, f"r/{sub}", d.get("title", ""), u, f"▲{d.get('ups',0)}")
+                    except Exception:
+                        continue
+
+            async def devto_job():
+                try:
+                    r = await client.get("https://dev.to/api/articles", params={"tag": cfg["devto"], "top": 3, "per_page": 5})
+                    if r.status_code == 200:
+                        for a in r.json() or []:
+                            push(tkey, bucket, "Dev.to", a.get("title", ""), a.get("url", ""), a.get("description") or "")
+                except Exception:
+                    pass
+
+            await asyncio.gather(gh_job(), hn_job(), reddit_job(), devto_job())
+            tracks_out[tkey] = bucket[:lim]
+
+        async def extra_defi_job():
+            if custom_topic or focus not in ("all", "web3_testnets"):
+                return
+            bucket = tracks_out.setdefault("web3_testnets", [])
+            try:
+                r = await client.get("https://api.llama.fi/protocols")
+                if r.status_code == 200:
+                    cutoff = time.time() - 10 * 86400
+                    recent = [x for x in r.json() if (x.get("listedAt") or 0) >= cutoff]
+                    recent.sort(key=lambda x: x.get("listedAt") or 0, reverse=True)
+                    for x in recent[:8]:
+                        push("web3_testnets", bucket, "DefiLlama", x.get("name", ""), x.get("url") or f"https://defillama.com/protocol/{x.get('slug','')}", f"{x.get('category','')} · {', '.join((x.get('chains') or [])[:3])}")
+            except Exception:
+                pass
+            tracks_out["web3_testnets"] = bucket[:lim]
+
+        async def extra_hf_job():
+            if custom_topic or focus not in ("all", "ai_agents"):
+                return
+            bucket = tracks_out.setdefault("ai_agents", [])
+            try:
+                r = await client.get("https://huggingface.co/api/spaces", params={"sort": "lastModified", "direction": "-1", "limit": 8})
+                if r.status_code == 200:
+                    for sp in r.json() or []:
+                        sid = sp.get("id", "")
+                        if sid:
+                            push("ai_agents", bucket, "HuggingFace", sid, f"https://huggingface.co/spaces/{sid}", f"♥{sp.get('likes',0)} · {sp.get('sdk','')}")
+            except Exception:
+                pass
+            tracks_out["ai_agents"] = bucket[:lim]
+
+        await asyncio.gather(
+            *[run_track(k, v) for k, v in selected.items()],
+            extra_defi_job(),
+            extra_hf_job(),
+        )
+
+    if req.only_new and new_urls:
+        _mark_radar_seen(list(set(new_urls)))
+
+    total = sum(len(v) for v in tracks_out.values())
+    return {
+        "ok": True,
+        "version": VERSION,
+        "focus": focus,
+        "custom_topic": custom_topic,
+        "total_items": total,
+        "sources_hit": sources_hit,
+        "tracks": {k: {"label": DEEP_TRACKS[k]["label"], "items": v} for k, v in tracks_out.items() if v},
+    }
