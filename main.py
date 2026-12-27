@@ -18,7 +18,7 @@ HELPER_TOKEN = os.getenv("HELPER_TOKEN", "").strip()
 DB_PATH = os.getenv("MEMORY_DB_PATH", "hoshino_memory.db")
 UA = "HoshinoHelper/2.0 (+https://hoshino.go.altare.global)"
 
-app = FastAPI(title="Hoshino Altare Helper", version="2.0.0")
+app = FastAPI(title="Hoshino Altare Helper", version="2.1.0")
 
 
 def init_db():
@@ -451,3 +451,277 @@ async def sticker_make(req: StickerReq, x_helper_token: Optional[str] = Header(d
         "bytes": len(out_bytes),
         "base64": base64.b64encode(out_bytes).decode("ascii"),
     }
+
+
+# ============================================================
+# v2.1.0: Multi-Source Day-1 Project Radar (10 keyless sources)
+# ============================================================
+RADAR_EXCLUDED = re.compile(r"\b(solana|sol|robinhood|pump\.fun|raydium|jupiter)\b", re.IGNORECASE)
+
+def _radar_allowed(text: str) -> bool:
+    return not RADAR_EXCLUDED.search(text or "")
+
+def _seen_radar(url: str) -> bool:
+    if not url:
+        return True
+    try:
+        conn = _db()
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS radar_seen (url TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)"
+        )
+        cur = conn.execute("SELECT 1 FROM radar_seen WHERE url = ?", (url,))
+        hit = cur.fetchone() is not None
+        conn.close()
+        return hit
+    except Exception:
+        return False
+
+def _mark_radar_seen(urls: list[str]):
+    try:
+        now = int(time.time())
+        conn = _db()
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS radar_seen (url TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)"
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO radar_seen (url, seen_at) VALUES (?, ?)",
+            [(u, now) for u in urls if u],
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+class RadarReq(BaseModel):
+    category: str = "all"   # all | web3 | ai | games | depin
+    limit: int = 25
+    only_new: bool = True
+
+@app.post("/radar")
+async def radar(req: RadarReq, x_helper_token: Optional[str] = Header(default=None)):
+    _check_auth(x_helper_token)
+    cat = (req.category or "all").lower().strip()
+    lim = max(5, min(int(req.limit or 25), 60))
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; HoshinoRadar/2.1)"}
+    items: list[dict] = []
+    source_stats: dict[str, int] = {}
+
+    def add_item(source: str, title: str, url: str, summary: str = "", tag: str = ""):
+        if not title or not url:
+            return
+        blob = f"{title} {summary} {url}"
+        if not _radar_allowed(blob):
+            return
+        if req.only_new and _seen_radar(url):
+            return
+        items.append({"source": source, "title": title.strip()[:140], "url": url.strip(), "summary": (summary or "").strip()[:220], "tag": tag})
+        source_stats[source] = source_stats.get(source, 0) + 1
+
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+        async def fetch_defillama_protocols():
+            try:
+                r = await client.get("https://api.llama.fi/protocols")
+                if r.status_code != 200:
+                    return
+                data = r.json()
+                cutoff = time.time() - 14 * 86400
+                recent = [p for p in data if (p.get("listedAt") or 0) >= cutoff]
+                recent.sort(key=lambda p: p.get("listedAt") or 0, reverse=True)
+                for p in recent[:12]:
+                    chains = ", ".join((p.get("chains") or [])[:3])
+                    add_item("DefiLlama", p.get("name", ""), p.get("url") or f"https://defillama.com/protocol/{p.get('slug','')}", f"{p.get('category','')} · {chains}", "web3")
+            except Exception:
+                pass
+
+        async def fetch_defillama_raises():
+            try:
+                r = await client.get("https://api.llama.fi/raises")
+                if r.status_code != 200:
+                    return
+                raises = (r.json().get("raises") or [])[-15:]
+                raises.reverse()
+                for x in raises[:8]:
+                    amt = f"${x.get('amount')}M" if x.get("amount") else ""
+                    add_item("DefiLlama-Raises", f"{x.get('name','')} ({x.get('round','')})", x.get("source") or "", f"{amt} · {x.get('category','')} · {', '.join((x.get('chains') or [])[:2])}", "web3")
+            except Exception:
+                pass
+
+        async def fetch_github_fresh():
+            try:
+                q_map = {
+                    "ai": "topic:ai-agent OR topic:mcp pushed:>2026-12-20",
+                    "games": "onchain game OR web3 game pushed:>2026-12-15",
+                    "depin": "depin OR decentralized vpn pushed:>2026-12-01",
+                }
+                q = q_map.get(cat, "topic:ai-agent OR topic:mcp OR topic:web3 OR topic:depin pushed:>2026-12-22")
+                r = await client.get("https://api.github.com/search/repositories", params={"q": q, "sort": "updated", "order": "desc", "per_page": 10})
+                if r.status_code != 200:
+                    return
+                for repo in r.json().get("items") or []:
+                    add_item("GitHub", repo.get("full_name", ""), repo.get("html_url", ""), f"★{repo.get('stargazers_count',0)} · {repo.get('description') or ''}", "dev")
+            except Exception:
+                pass
+
+        async def fetch_hn_show():
+            try:
+                r = await client.get("https://hn.algolia.com/api/v1/search_by_date", params={"tags": "show_hn", "hitsPerPage": 10})
+                if r.status_code != 200:
+                    return
+                for h in r.json().get("hits") or []:
+                    u = h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}"
+                    add_item("Show HN", h.get("title", ""), u, f"▲{h.get('points',0)}", "ai")
+            except Exception:
+                pass
+
+        async def fetch_hf_models():
+            try:
+                r = await client.get("https://huggingface.co/api/spaces", params={"sort": "likes", "direction": "-1", "limit": 8})
+                if r.status_code != 200:
+                    return
+                for sp in r.json() or []:
+                    sid = sp.get("id", "")
+                    if sid:
+                        add_item("HuggingFace", sid, f"https://huggingface.co/spaces/{sid}", f"♥{sp.get('likes',0)} · {sp.get('sdk','')}", "ai")
+            except Exception:
+                pass
+
+        async def fetch_producthunt():
+            try:
+                r = await client.get("https://www.producthunt.com/feed")
+                if r.status_code != 200:
+                    return
+                soup = BeautifulSoup(r.text, "html.parser")
+                for e in soup.find_all("entry")[:8]:
+                    t = e.find("title")
+                    l = e.find("link")
+                    href = l.get("href", "") if l else ""
+                    if t and href:
+                        add_item("ProductHunt", t.get_text(" ", strip=True), href, "", "launch")
+            except Exception:
+                pass
+
+        async def fetch_reddit():
+            subs = ["LocalLLaMA", "DePIN", "cryptogaming", "ethdev"]
+            for sub in subs:
+                try:
+                    r = await client.get(f"https://www.reddit.com/r/{sub}/new.json?limit=4")
+                    if r.status_code != 200:
+                        continue
+                    for ch in ((r.json().get("data") or {}).get("children") or []):
+                        d = ch.get("data") or {}
+                        u = d.get("url") or f"https://www.reddit.com{d.get('permalink','')}"
+                        add_item(f"r/{sub}", d.get("title", ""), u, f"▲{d.get('ups',0)}", sub.lower())
+                except Exception:
+                    continue
+
+        async def fetch_coingecko():
+            try:
+                r = await client.get("https://api.coingecko.com/api/v3/search/trending")
+                if r.status_code != 200:
+                    return
+                for c in (r.json().get("coins") or [])[:6]:
+                    it = c.get("item") or {}
+                    slug = it.get("slug") or it.get("id", "")
+                    add_item("CoinGecko", f"{it.get('name','')} ({it.get('symbol','')})", f"https://www.coingecko.com/en/coins/{slug}", f"Rank #{it.get('market_cap_rank') or '?'}", "web3")
+            except Exception:
+                pass
+
+        async def fetch_devto():
+            try:
+                tag = "web3" if cat in ("web3", "games", "depin") else "ai"
+                r = await client.get("https://dev.to/api/articles", params={"tag": tag, "top": 2, "per_page": 6})
+                if r.status_code != 200:
+                    return
+                for a in r.json() or []:
+                    add_item("Dev.to", a.get("title", ""), a.get("url", ""), a.get("description") or "", tag)
+            except Exception:
+                pass
+
+        async def fetch_lobsters():
+            try:
+                r = await client.get("https://lobste.rs/newest.json")
+                if r.status_code != 200:
+                    return
+                for s in (r.json() or [])[:6]:
+                    add_item("Lobsters", s.get("title", ""), s.get("url") or s.get("comments_url", ""), ", ".join((s.get("tags") or [])[:3]), "dev")
+            except Exception:
+                pass
+
+        await asyncio.gather(
+            fetch_defillama_protocols(),
+            fetch_defillama_raises(),
+            fetch_github_fresh(),
+            fetch_hn_show(),
+            fetch_hf_models(),
+            fetch_producthunt(),
+            fetch_reddit(),
+            fetch_coingecko(),
+            fetch_devto(),
+            fetch_lobsters(),
+        )
+
+    # Deduplicate within this batch & keep top lim
+    seen_now = set()
+    final_items = []
+    for it in items:
+        u = it["url"].split("?")[0].rstrip("/")
+        if u in seen_now:
+            continue
+        seen_now.add(u)
+        final_items.append(it)
+        if len(final_items) >= lim:
+            break
+
+    if req.only_new and final_items:
+        _mark_radar_seen([x["url"] for x in final_items])
+
+    return {
+        "ok": True,
+        "count": len(final_items),
+        "sources_hit": source_stats,
+        "items": final_items,
+    }
+
+
+# ============================================================
+# v2.1.0: Free Voice Synthesis (/tts via edge-tts, zero API key)
+# ============================================================
+TTS_VOICES = {
+    "fa": "fa-IR-DilaraNeural",
+    "fa_male": "fa-IR-FaridNeural",
+    "ja": "ja-JP-NanamiNeural",
+    "en": "en-US-AriaNeural",
+}
+
+class TTSReq(BaseModel):
+    text: str
+    lang: str = "fa"       # fa | ja | en | fa_male
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+
+@app.post("/tts")
+async def tts_synth(req: TTSReq, x_helper_token: Optional[str] = Header(default=None)):
+    _check_auth(x_helper_token)
+    txt = (req.text or "").strip()
+    if not txt:
+        raise HTTPException(status_code=400, detail="Empty text")
+    txt = txt[:800]
+    voice = TTS_VOICES.get((req.lang or "fa").lower().strip(), TTS_VOICES["fa"])
+    try:
+        import edge_tts
+        comm = edge_tts.Communicate(text=txt, voice=voice, rate=req.rate or "+0%", pitch=req.pitch or "+0Hz")
+        buf = bytearray()
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio":
+                buf.extend(chunk["data"])
+        if not buf:
+            raise HTTPException(status_code=500, detail="No audio generated")
+        return {
+            "ok": True,
+            "voice": voice,
+            "mime": "audio/mpeg",
+            "bytes": len(buf),
+            "base64": base64.b64encode(bytes(buf)).decode("ascii"),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"TTS failed: {e}")
