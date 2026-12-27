@@ -18,7 +18,8 @@ HELPER_TOKEN = os.getenv("HELPER_TOKEN", "").strip()
 DB_PATH = os.getenv("MEMORY_DB_PATH", "hoshino_memory.db")
 UA = "HoshinoHelper/2.0 (+https://hoshino.go.altare.global)"
 
-app = FastAPI(title="Hoshino Altare Helper", version="2.1.0")
+VERSION = "2.1.1"
+app = FastAPI(title="Hoshino Altare Helper", version=VERSION)
 
 
 def init_db():
@@ -105,7 +106,7 @@ def root():
     return {
         "ok": True,
         "service": "hoshino-altare-helper",
-        "version": "2.0.0",
+        "version": VERSION,
         "uptime_sec": int(time.time() - START_TIME),
         "auth_enabled": bool(HELPER_TOKEN),
         "memories_count": total_mem,
@@ -128,7 +129,7 @@ def root():
 def health():
     return {
         "ok": True,
-        "version": "2.0.0",
+        "version": VERSION,
         "uptime_sec": int(time.time() - START_TIME),
     }
 
@@ -500,6 +501,12 @@ class RadarReq(BaseModel):
 @app.post("/radar")
 async def radar(req: RadarReq, x_helper_token: Optional[str] = Header(default=None)):
     _check_auth(x_helper_token)
+    try:
+        return await _radar_impl(req)
+    except Exception as e:
+        return {"ok": False, "count": 0, "sources_hit": {}, "items": [], "error": f"{type(e).__name__}: {e}"}
+
+async def _radar_impl(req: RadarReq):
     cat = (req.category or "all").lower().strip()
     lim = max(5, min(int(req.limit or 25), 60))
     headers = {"User-Agent": "Mozilla/5.0 (compatible; HoshinoRadar/2.1)"}
